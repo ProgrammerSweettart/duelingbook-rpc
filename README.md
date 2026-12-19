@@ -34,6 +34,12 @@ Then open duelingbook.com with **Discord running** (the desktop app — Discord 
 
 To update later, run the same command again. To remove it: `~/.duelingbook-rpc/uninstall.sh`
 
+## Bonus: RPS book
+
+A separate userscript that remembers every rock-paper-scissors throw you see — duels you play, duels you watch, and **replays you open** — and shows your opponent's history on the RPS screen, with a suggested throw once there's enough data to mean something. Never seen them? It falls back to what everyone you've recorded tends to throw.
+
+**[Install the RPS book](https://raw.githubusercontent.com/ProgrammerSweettart/duelingbook-rpc/main/userscripts/db-rps.user.js)** (Tampermonkey opens it). It doesn't need the background app — it works on its own. To build up history on someone fast, open their replays: each one adds every RPS round in it.
+
 ## What it doesn't share
 
 Your **deck name** and **the cards you play** only show during **rated duels**. Deck building, solo testing and unrated games stay vague on purpose, so nobody scouts your tech off your Discord. Everything else on the card is already public to your opponent anyway.
