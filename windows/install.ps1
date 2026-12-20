@@ -6,7 +6,7 @@ $dir  = Split-Path -Parent $PSScriptRoot
 $node = (Get-Command node -ErrorAction Stop).Source
 Write-Host "node:    $node"
 Write-Host "project: $dir"
-if (-not (Test-Path "$dir\node_modules\@xhayper\discord-rpc")) {
+if (-not (Test-Path "$dir\node_modules\@xhayper\discord-rpc") -or -not (Test-Path "$dir\node_modules\discord.js")) {
   Write-Host "installing dependencies..."
   Push-Location $dir; npm install --omit=dev --no-audit --no-fund; Pop-Location
 }

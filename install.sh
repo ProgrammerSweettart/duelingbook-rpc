@@ -37,7 +37,7 @@ if [ -n "$SRC" ] && [ "$SRC" != "$APP" ]; then
   info "installing from this folder"
   mkdir -p "$APP"
   # keep the user's config and recordings; refresh the code
-  for f in server.js package.json package-lock.json lib userscripts scripts launchd systemd windows uninstall.sh install.sh README.md LICENSE; do
+  for f in server.js package.json package-lock.json lib userscripts scripts launchd systemd windows uninstall.sh install.sh setup-bot.sh README.md LICENSE docs; do
     [ -e "$SRC/$f" ] || continue
     rm -rf "${APP:?}/$f"          # replace outright; cp -R into an existing dir would nest it
     cp -R "$SRC/$f" "$APP/$f"
@@ -97,8 +97,8 @@ info "Node $("$NODE" --version)"
 
 # ---------------------------------------------------------------- deps
 NPM_CLI="$(dirname "$NODE")/../lib/node_modules/npm/bin/npm-cli.js"
-if [ ! -d "$APP/node_modules/@xhayper/discord-rpc" ]; then
-  info "installing the Discord library"
+if [ ! -d "$APP/node_modules/@xhayper/discord-rpc" ] || [ ! -d "$APP/node_modules/discord.js" ]; then
+  info "installing the Discord libraries"
   if [ -f "$NPM_CLI" ]; then
     "$NODE" "$NPM_CLI" install --omit=dev --no-audit --no-fund --loglevel=error >/dev/null
   else
@@ -159,5 +159,6 @@ $(say "Almost done — 2 things left, both in your browser:")
 
 Then open duelingbook.com and make sure Discord is running. That's it.
 
+  Optional RPS bot for Discord:  ~/.duelingbook-rpc/setup-bot.sh
   Uninstall:  ~/.duelingbook-rpc/uninstall.sh
 EOF

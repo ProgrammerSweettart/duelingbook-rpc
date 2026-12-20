@@ -18,7 +18,8 @@
   "type": "commonjs",
   "private": "true",
   "dependencies": {
-    "@xhayper/discord-rpc": "^1.3.4"
+    "@xhayper/discord-rpc": "^1.3.4",
+    "discord.js": "^14.28.1"
   },
   "engines": {
     "node": ">=20"

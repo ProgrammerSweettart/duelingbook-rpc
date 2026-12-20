@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DuelingBook → Discord Rich Presence
 // @namespace    duelingbook-rpc
-// @version      0.9.0
+// @version      1.0.1
 // @description  Sends deck-editor / duel / watching / browsing / AFK state to the local duelingbook-rpc service, which mirrors it to Discord.
 // @author       duelingbook-rpc
 // @match        https://www.duelingbook.com/*
@@ -48,8 +48,10 @@ function pageMain() {
   'use strict';
   if (window.__dbrpc) return;
 
-  const VERSION = '0.9.0';
-  const ENDPOINT = 'http://127.0.0.1:41337/presence';
+  const VERSION = '1.0.1';
+  const BASE = 'http://127.0.0.1:41337';
+  const ENDPOINT = BASE + '/presence';
+  const ON_REPLAY_PAGE = /^\/replay/.test(location.pathname); // replay tabs forward RPS only, never presence
   const EV_SEND = '__dbrpc_send';
   const EV_RESULT = '__dbrpc_result';
   const bridgeUp = document.documentElement.hasAttribute('data-dbrpc-bridge');
@@ -178,11 +180,22 @@ function pageMain() {
     const d = decks.find((x) => x && Number(x.id) === Number(id));
     return d ? str(d.label) || str(d.name) : undefined;
   }
+  const liveRpsRound = new Map(); // duelId → rounds seen (the server's `seconds` is the real identity)
+  function noteLiveRps(m) {
+    const d = currentDuelId();
+    const i = liveRpsRound.get(d) || 0;
+    liveRpsRound.set(d, i + 1);
+    if (liveRpsRound.size > 40) liveRpsRound.delete(liveRpsRound.keys().next().value);
+    const { player1, player2, player1_choice, player2_choice, winner, seconds } = m;
+    queueRps({ kind: 'live', duelId: d, round: i, me: me(), msg: { player1, player2, player1_choice, player2_choice, winner, seconds } });
+  }
+
   function onInbound(text) {
     if (typeof text !== 'string' || text.length > 65536) return;
     let m;
     try { m = JSON.parse(text); } catch { return; }
     if (!m || typeof m !== 'object') return;
+    if (m.action === 'Duel' && m.play === 'RPS') noteLiveRps(m);
     if (m.action === 'Duel' || m.action === 'Watch duel') { noteScore(m); noteWatchers(m); }
     if (m.action === 'Duel') noteCardPlay(m);
     if (m.action === 'Duel' && (m.play === 'Siding' || m.play === 'Siding with cards')) noteSidingScore(m);
@@ -235,6 +248,34 @@ function pageMain() {
       };
     } catch (e) { if (debug()) console.warn('[dbrpc] WebSocket hook failed', e); }
   })();
+  // Replays: the replay page POSTs to /view-replay once you've passed its Cloudflare check, and
+  // gets the whole duel back — RPS rounds included, which the viewer then deletes before playback.
+  // We read that response; we never make the request.
+  (function hookReplayLoads() {
+    try {
+      const open = XMLHttpRequest.prototype.open, sendX = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        try { this.__dbrpcReplay = /\/view-replay/.test(String(url)); } catch { /* ignore */ }
+        return open.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function () {
+        if (this.__dbrpcReplay) {
+          this.addEventListener('load', () => {
+            try {
+              if (this.status !== 200) return;
+              const data = JSON.parse(this.responseText);
+              if (!data || !Array.isArray(data.plays)) return;
+              const name = (p) => (p && typeof p.username === 'string' ? { username: p.username } : undefined);
+              queueRps({ kind: 'replay', data: { id: data.id, format: data.format, player1: name(data.player1), player2: name(data.player2), plays: data.plays.filter((x) => x && x.play === 'RPS') } });
+              flushRps();
+            } catch { /* never break the replay viewer */ }
+          });
+        }
+        return sendX.apply(this, arguments);
+      };
+    } catch (e) { if (debug()) console.warn('[dbrpc] XHR hook failed', e); }
+  })();
+
   // Local input is a stronger "not AFK" signal than waiting for the server's Back broadcast.
   const notAway = () => { awaySince = null; };
   for (const evt of ['mousedown', 'keydown', 'touchstart']) window.addEventListener(evt, notAway, { capture: true, passive: true });
@@ -392,15 +433,39 @@ function pageMain() {
     inflight.delete(d.id);
     d.ok ? p.resolve() : p.reject(new Error(d.error || 'relay failed'));
   });
-  function send(json) {
-    if (!bridgeUp) return fetch(ENDPOINT, { method: 'POST', mode: 'cors', headers: { 'Content-Type': 'text/plain' }, body: json, keepalive: true })
+  function send(json, path = '/presence') {
+    if (!bridgeUp) return fetch(BASE + path, { method: 'POST', mode: 'cors', headers: { 'Content-Type': 'text/plain', 'X-DBRPC': '1' }, body: json, keepalive: true })
       .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); });
     const id = ++sendSeq;
     return new Promise((resolve, reject) => {
       inflight.set(id, { resolve, reject });
       setTimeout(() => { if (inflight.delete(id)) reject(new Error('no reply from the extension half')); }, 10000);
-      document.dispatchEvent(new CustomEvent(EV_SEND, { detail: JSON.stringify({ id, body: json }) }));
+      document.dispatchEvent(new CustomEvent(EV_SEND, { detail: JSON.stringify({ id, path, body: json }) }));
     });
+  }
+
+  // ---- RPS rounds → the local service, which keeps the book and feeds the Discord bot.
+  // Queued so nothing is lost while the service restarts; flushed every tick.
+  const rpsQueue = [];
+  let rpsFlushing = false;
+  function queueRps(item) { rpsQueue.push(item); if (rpsQueue.length > 300) rpsQueue.splice(rpsFlushing ? 1 : 0, 1); }
+  async function flushRps() {
+    if (rpsFlushing || !rpsQueue.length) return;
+    rpsFlushing = true;
+    const remove = (item) => { const k = rpsQueue.indexOf(item); if (k !== -1) rpsQueue.splice(k, 1); };
+    while (rpsQueue.length) {
+      const item = rpsQueue[0]; // by identity: the overflow cap may shift the queue while we await
+      try {
+        await send(JSON.stringify(item), '/rps');
+        remove(item);
+      } catch (e) {
+        // the service answered "no" to this item: drop it, or it would block every round behind it.
+        // Anything else (service down, restarting) keeps the queue for the next tick.
+        if (/HTTP 4\d\d/.test(String(e && e.message))) { remove(item); continue; }
+        break;
+      }
+    }
+    rpsFlushing = false;
   }
   async function post(payload, { force = false } = {}) {
     const json = JSON.stringify(payload);
@@ -461,8 +526,15 @@ function pageMain() {
     return out;
   }
 
+  // Only a tab that has looked like the DuelingBook client may post presence or clear it on close:
+  // deck/banlist/log/tourney pages opened in new tabs would otherwise blank the main tab's card.
+  let wasClient = false;
   function tick() {
+    flushRps();
     const s = settle(computeState());
+    if (ON_REPLAY_PAGE) return s; // the replay viewer's globals mimic a live duel; never report from it
+    if (s.kind !== 'none') wasClient = true;
+    if (!wasClient) return s;
     post(Object.assign({ v: 1, source: `userscript@${VERSION}` }, s.kind === 'none' ? s : Object.assign(identity(), s)));
     return s;
   }
@@ -473,6 +545,7 @@ function pageMain() {
     setInterval(tick, POLL_MS);
     tick();
     window.addEventListener('pagehide', () => {
+      if (ON_REPLAY_PAGE || !wasClient) return;
       const body = JSON.stringify({ v: 1, kind: 'none', source: `userscript@${VERSION}/pagehide` });
       try { document.dispatchEvent(new CustomEvent(EV_SEND, { detail: JSON.stringify({ id: 0, body }) })); } catch { /* ignore */ }
       if (!bridgeUp) { try { navigator.sendBeacon(ENDPOINT, body); } catch { /* ignore */ } }
@@ -487,7 +560,8 @@ function pageMain() {
 // ---------------------------------------------------------------------------
 (() => {
   'use strict';
-  const ENDPOINT = 'http://127.0.0.1:41337/presence';
+  const BASE = 'http://127.0.0.1:41337';
+  const PATHS = new Set(['/presence', '/rps']); // the page half can only reach these two
   const EV_SEND = '__dbrpc_send';
   const EV_RESULT = '__dbrpc_result';
   const gmx = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
@@ -506,9 +580,9 @@ function pageMain() {
       try {
         gmx({
           method: 'POST',
-          url: ENDPOINT,
+          url: BASE + (PATHS.has(msg.path) ? msg.path : '/presence'),
           // text/plain keeps it a CORS "simple" request, so the service never sees a preflight
-          headers: { 'Content-Type': 'text/plain' },
+          headers: { 'Content-Type': 'text/plain', 'X-DBRPC': '1' }, // the service refuses writes without it
           data: msg.body,
           timeout: 8000,
           onload: (r) => reply(r.status >= 200 && r.status < 300, `HTTP ${r.status}`),

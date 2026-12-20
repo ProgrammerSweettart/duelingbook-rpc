@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const capDir = path.join(__dirname, '..', 'captures');
 const capture = fs.existsSync(capDir) ? fs.readdirSync(capDir).filter((f) => /^dbcap-.*\.json$/.test(f)).sort().pop() : null;
 
-function loadUserscript(reveal) {
+function loadUserscript(reveal, { pathname = '/' } = {}) {
   const src = fs.readFileSync(path.join(__dirname, '..', 'userscripts', 'db-presence.user.js'), 'utf8');
   const els = {};
   class FakeWS {
@@ -20,6 +20,11 @@ function loadUserscript(reveal) {
     emit(data) { for (const f of this.listeners.message || []) f({ data }); }
     send() {} // patched by the userscript's outbound hook
   }
+  function FakeXHR() { this.l = {}; this.status = 0; this.responseText = ''; }
+  FakeXHR.prototype.open = function (m, url) { this.url = url; };
+  FakeXHR.prototype.send = function () {};
+  FakeXHR.prototype.addEventListener = function (t, f) { (this.l[t] = this.l[t] || []).push(f); };
+  FakeXHR.prototype.respond = function (body) { this.status = 200; this.responseText = body; (this.l.load || []).forEach((f) => f()); };
   const mem = new Map();
   if (reveal) mem.set('dbrpc.reveal', reveal);
   const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
@@ -36,12 +41,20 @@ function loadUserscript(reveal) {
       createElement: stubEl, documentElement: stubEl(), head: null,
     },
     CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
-    location: { href: 'https://www.duelingbook.com/' },
-    navigator: { sendBeacon() {} },
+    location: { href: 'https://www.duelingbook.com' + pathname, pathname },
+    navigator: { sendBeacon: (url, body) => { win.__beacons.push(JSON.parse(body)); } },
     localStorage: storage, sessionStorage: storage,
-    fetch: async (url, opts) => { win.__lastPost = JSON.parse(opts.body); return { ok: true }; }, // what the service would receive
+    // what the service would receive, split by endpoint
+    __presencePosts: [], __rpsPosts: [], __beacons: [], __pagehide: [], __headers: [],
+    fetch: async (url, opts) => {
+      win.__headers.push(opts.headers || {});
+      const body = JSON.parse(opts.body);
+      if (/\/rps$/.test(url)) win.__rpsPosts.push(body); else { win.__lastPost = body; win.__presencePosts.push(body); }
+      return { ok: true };
+    },
+    XMLHttpRequest: FakeXHR,
     setInterval: () => 0, setTimeout: () => 0, clearTimeout() {},
-    addEventListener() {}, console,
+    addEventListener: (type, f) => { if (type === 'pagehide') win.__pagehide.push(f); }, console,
     WebSocket: FakeWS,
   };
   win.window = win;
@@ -93,8 +106,11 @@ function runReplay(reveal) {
   return { transitions, events, win };
 }
 
-test('replays the captured match through the userscript', { skip: !capture && 'no captures/dbcap-*.json' }, () => {
+const drain = async () => { for (let k = 0; k < 50; k++) await new Promise((r) => setImmediate(r)); };
+
+test('replays the captured match through the userscript', { skip: !capture && 'no captures/dbcap-*.json' }, async () => {
   const { transitions, events, win } = runReplay();
+  await drain(); // the RPS queue flushes asynchronously, as it would between real ticks
   // eslint-disable-next-line no-console
   console.log('  transitions:\n' + transitions.map((t) => '    ' + JSON.stringify(t)).join('\n'));
 
@@ -156,6 +172,12 @@ test('replays the captured match through the userscript', { skip: !capture && 'n
   assert.equal(wres.winner, 'GalaxiaxD');
   assert.equal(wres.score, undefined, 'rejoined mid-best-of-3 with no siding witnessed → no score to claim');
   assert.equal(transitions[transitions.indexOf(wres) + 1].kind, 'watching', 'back to watching on the rematch');
+  // every RPS round the socket delivered went to /rps, with the duel and the server's clock
+  const live = win.__rpsPosts.filter((x) => x.kind === 'live');
+  assert.deepEqual(live.map((x) => `${x.duelId}:${x.msg.seconds}:${x.msg.player2_choice}`), [
+    '85222691:14:Scissors', '85222855:16:Scissors', '85222855:24:Rock', '85223199:1654:Paper', '85223199:1657:Rock']);
+  assert.ok(live.every((x) => x.me === 'Sweettart'), 'tells the service who "you" are');
+  assert.deepEqual(Object.keys(live[0].msg).sort(), ['player1', 'player1_choice', 'player2', 'player2_choice', 'seconds', 'winner'], 'only the round, nothing else from the socket');
   const res = transitions.find((t) => t.kind === 'result');
   assert.ok(res && res.at >= '01:40:49' && res.at < '01:41:01', 'result card right after the final concession');
   assert.equal(res.won, false); assert.equal(String(res.score), '0,2,0');
@@ -182,4 +204,106 @@ test("reveal policy: 'ranked' hides deck-building and solo; 'always' still never
   assert.ok(setIds.size > 0 && !withCard.some((d) => setIds.has(d.lastCard.id)), 'nothing I set face-down ever becomes the art');
   const summoned = new Set(mine((p) => ['Normal Summon', 'SS ATK', 'SS DEF', 'Activate ST', 'To ST', 'OL ATK', 'OL DEF', 'Declare'].includes(p)).filter((e) => e.json.card).map((e) => e.json.card.id));
   for (const d of withCard) assert.ok(summoned.has(d.lastCard.id), `card ${d.lastCard.id} shown only because of a public play`);
+});
+
+test('replay tab: hands the RPS rounds to the service, and never touches your Discord card', async () => {
+  const { win } = loadUserscript(undefined, { pathname: '/replay' });
+  const xhr = new win.XMLHttpRequest();
+  xhr.open('POST', 'https://www.duelingbook.com/view-replay?id=745503-88121732');
+  xhr.send();
+  xhr.respond(JSON.stringify({
+    id: 88121732, format: 'gr', player1: { username: 'Alpha', pic: '1.jpg', rating: 900 }, player2: { username: 'Beta' },
+    plays: [
+      { play: 'RPS', seconds: 3, player1_choice: 'Rock', player2_choice: 'Paper', winner: 'Beta' },
+      { play: 'Normal Summon', username: 'Alpha', card: { id: 4137, name: 'Swap Frog' } },
+      { play: 'Duel message', username: 'Alpha', message: 'gl' },
+    ],
+  }));
+  await drain();
+  assert.equal(win.__rpsPosts.length, 1);
+  assert.ok(win.__headers.every((h) => h['X-DBRPC'] === '1'), 'every post carries the relay header');
+  const sent = win.__rpsPosts[0];
+  assert.equal(sent.kind, 'replay');
+  assert.deepEqual(sent.data.player1, { username: 'Alpha' }, 'only the name leaves the page, not rating or picture');
+  assert.deepEqual(sent.data.plays.map((p) => p.play), ['RPS'], 'chat and card plays stay on the page');
+  // a replay that isn't a replay request is ignored
+  const other = new win.XMLHttpRequest();
+  other.open('POST', 'https://www.duelingbook.com/php-scripts/like-replay.php');
+  other.send(); other.respond('{"plays":[{"play":"RPS","player1":"X","player2":"Y","player1_choice":"Rock","player2_choice":"Rock","seconds":1}]}');
+  win.__dbrpc.tick(); await drain(); // give a wrongly-queued item every chance to be sent
+  assert.equal(win.__rpsPosts.length, 1, 'a non-replay request is never read');
+  // presence: nothing posted from this tab, and closing it doesn't clear the card
+  win.currentLabel = 'duel_start'; win.duel_active = true; win.duelId = 88121732; win.duelist = false;
+  win.__dbrpc.tick();
+  assert.equal(win.__presencePosts.length, 0, 'a replay tab must not overwrite the main tab\'s card');
+  win.__pagehide.forEach((f) => f());
+  assert.equal(win.__beacons.length, 0, 'nor clear it on close');
+});
+
+test('a round the service rejects is dropped instead of blocking the queue', async () => {
+  const { win } = loadUserscript();
+  let calls = 0;
+  win.fetch = async (url, opts) => {
+    if (!/\/rps$/.test(url)) return { ok: true };
+    calls++;
+    const body = JSON.parse(opts.body);
+    if (body.msg.seconds === 1) return { ok: false, status: 400 };     // poison
+    if (body.msg.seconds === 3 && calls < 4) throw new Error('Failed to fetch'); // service briefly down
+    win.__rpsPosts.push(body); return { ok: true, status: 200 };
+  };
+  const ws = new win.WebSocket('wss://duel.duelingbook.com:8443/');
+  win.duelId = 5;
+  for (const sec of [1, 2, 3]) ws.emit(JSON.stringify({ action: 'Duel', play: 'RPS', player1: 'A', player2: 'B', player1_choice: 'Rock', player2_choice: 'Rock', winner: '', seconds: sec }));
+  for (let k = 0; k < 4; k++) { win.__dbrpc.tick(); await drain(); }
+  assert.deepEqual(win.__rpsPosts.map((x) => x.msg.seconds), [2, 3], 'the 400 was dropped, the outage was retried');
+});
+
+test('a non-client DuelingBook tab (deck, banlist, log…) never posts presence or clears it', () => {
+  const { win } = loadUserscript(undefined, { pathname: '/banlist' });
+  win.__dbrpc.tick();
+  win.__pagehide.forEach((f) => f());
+  assert.equal(win.__presencePosts.length, 0);
+  assert.equal(win.__beacons.length, 0);
+});
+
+test('the real relay path: page half → CustomEvent → GM_xmlhttpRequest, header and path whitelist', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'userscripts', 'db-presence.user.js'), 'utf8');
+  const handlers = {}, attrs = new Set(), requests = [];
+  const el = () => ({ textContent: '', remove() {}, appendChild() {}, setAttribute() {} });
+  const docEl = { hasAttribute: (a) => attrs.has(a), setAttribute: (a) => attrs.add(a), appendChild() {} };
+  class FakeWS { constructor() { this.l = {}; } addEventListener(t, f) { (this.l[t] = this.l[t] || []).push(f); } emit(d) { (this.l.message || []).forEach((f) => f({ data: d })); } send() {} }
+  let status = 200;
+  const win = {
+    document: {
+      readyState: 'complete', getElementById: () => null, createElement: el, documentElement: docEl, head: null,
+      addEventListener: (t, f) => { (handlers[t] = handlers[t] || []).push(f); },
+      dispatchEvent: (e) => { (handlers[e.type] || []).forEach((f) => f(e)); },
+    },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
+    GM_xmlhttpRequest: (req) => { requests.push(req); setImmediate(() => req.onload({ status })); },
+    location: { href: 'https://duelingbook.com/', pathname: '/' }, navigator: { sendBeacon() {} },
+    localStorage: { getItem: () => null, setItem() {} }, sessionStorage: { getItem: () => null, setItem() {} },
+    setInterval: () => 0, setTimeout, clearTimeout, addEventListener() {}, console, WebSocket: FakeWS,
+    XMLHttpRequest: function () {}, Date,
+  };
+  win.XMLHttpRequest.prototype.open = function () {}; win.XMLHttpRequest.prototype.send = function () {};
+  win.window = win;
+  vm.createContext(win);
+  vm.runInContext(src, win); // sandbox half: sets the bridge flag, listens for the page
+  win.pageMain();
+  const ws = new win.WebSocket('wss://duel.duelingbook.com:8443/');
+  win.duelId = 3; win.username = 'Me';
+  const round = (sec) => JSON.stringify({ action: 'Duel', play: 'RPS', player1: 'Me', player2: 'Opp', player1_choice: 'Rock', player2_choice: 'Paper', winner: 'Opp', seconds: sec });
+  status = 400; ws.emit(round(1));                     // the service refuses this one
+  for (let k = 0; k < 3; k++) { win.__dbrpc.tick(); await drain(); }
+  status = 200; ws.emit(round(2));
+  for (let k = 0; k < 3; k++) { win.__dbrpc.tick(); await drain(); }
+  const rpsReqs = requests.filter((r) => r.url.endsWith('/rps'));
+  assert.ok(rpsReqs.length >= 2);
+  assert.ok(requests.every((r) => r.headers['X-DBRPC'] === '1' && r.url.startsWith('http://127.0.0.1:41337/')), 'header on every relayed request, to the service only');
+  assert.deepEqual(JSON.parse(rpsReqs.at(-1).data).msg.seconds, 2, 'the refused round was dropped, not retried forever');
+  assert.equal(rpsReqs.filter((r) => JSON.parse(r.data).msg.seconds === 1).length, 1, 'refused exactly once');
+  // a page script can't use the relay to reach any other path
+  win.document.dispatchEvent(new win.CustomEvent('__dbrpc_send', { detail: JSON.stringify({ id: 99, path: '/admin', body: '{}' }) }));
+  assert.equal(requests.at(-1).url, 'http://127.0.0.1:41337/presence', 'unknown paths are forced to /presence');
 });

@@ -8,6 +8,8 @@
 //   GET  /health     JSON status
 //   GET  /           human-readable status
 //   GET  /userscripts/<name>.user.js   serves the userscripts so Tampermonkey can install/update from a URL
+//   POST /rps        RPS rounds from the browser: {kind:'live', duelId, round, msg, me} | {kind:'replay', data}
+//   GET  /rps/player?name=X   that player's RPS stats (JSON)
 //
 // Runs under launchd (see install.sh); logs go to stdout → ~/Library/Logs/duelingbook-rpc.log
 
@@ -18,8 +20,13 @@ const { execSync } = require('node:child_process');
 
 const { DiscordPresence } = require('./lib/discord');
 const { normalizeState, toActivity } = require('./lib/presence');
+const rps = require('./lib/rps');
+const { RpsStore } = require('./lib/rps-store');
 
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+// Overridable so the test suite can run a throwaway instance beside the real one.
+const CONFIG_PATH = process.env.DBRPC_CONFIG || path.join(__dirname, 'config.json');
+const DATA_DIR = process.env.DBRPC_DATA_DIR || path.join(__dirname, 'data');
+const SECRETS_PATH = path.join(__dirname, 'secrets.json');
 const MAX_BODY = 64 * 1024;
 const STARTED_AT = Date.now();
 
@@ -42,7 +49,7 @@ function loadConfig() {
   const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   return {
     clientId: String(raw.clientId || ''),
-    port: Number(raw.port) || 41337,
+    port: Number(process.env.DBRPC_PORT) || Number(raw.port) || 41337,
     host: raw.host || '127.0.0.1',
     largeImageKey: raw.largeImageKey || undefined,
     largeImageText: raw.largeImageText || undefined,
@@ -55,6 +62,41 @@ function loadConfig() {
 
 let cfg = loadConfig();
 const discord = new DiscordPresence({ clientId: cfg.clientId, log });
+
+// ---- RPS book + Discord bot ----
+const store = new RpsStore(path.join(DATA_DIR, 'rps.json'), { log });
+function botToken() {
+  if (process.env.DUELINGBOOK_BOT_TOKEN) return process.env.DUELINGBOOK_BOT_TOKEN.trim();
+  try { const t = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8')).botToken; return typeof t === 'string' && t.trim() ? t.trim() : null; } catch { return null; }
+}
+let bot = null;
+if (!process.env.DBRPC_NO_BOT) {
+  const token = botToken();
+  if (token) {
+    try { bot = require('./lib/bot').createBot({ token, store, log }); }
+    catch (e) { log(`Discord bot off: couldn't load it (${e.message}). Re-run the installer to fetch discord.js.`); }
+  }
+  else log('Discord bot off — run setup-bot.sh to turn on the RPS bot');
+}
+
+function ingestRps(body) {
+  if (!body || typeof body !== 'object') return { error: 'bad body' };
+  if (typeof body.me === 'string' && body.me && body.me !== store.get('me')) store.set('me', body.me.slice(0, 40));
+  if (body.kind === 'live') {
+    const added = store.add(rps.rowsFromRound(rps.roundFromLive(body.msg, body.duelId, body.round)));
+    return { kind: 'live', added: added ? 1 : 0 };
+  }
+  if (body.kind === 'replay') {
+    const result = rps.roundsFromReplay(body.data);
+    if (!result) return { error: 'not a replay' };
+    let added = 0;
+    for (const r of result.rounds) if (store.add(rps.rowsFromRound(r))) added++;
+    log(`rps ← replay ${result.duelId}: ${result.players.join(' vs ')} · ${result.rounds.length} round${result.rounds.length === 1 ? '' : 's'}, ${added} new`);
+    if (bot) bot.deliver(result, added).catch((e) => log(`bot delivery failed: ${e.message}`));
+    return { kind: 'replay', duelId: result.duelId, rounds: result.rounds.length, added };
+  }
+  return { error: 'unknown kind' };
+}
 
 // ---- presence state ----
 let state = { kind: 'none' };
@@ -117,24 +159,32 @@ fs.watchFile(CONFIG_PATH, { interval: 2000 }, () => {
 });
 
 // ---- HTTP ----
+// Who may talk to the service.
+//  * Browsers: only DuelingBook pages get CORS headers (and the Private Network grant). Nothing is
+//    ever granted to Origin "null", which any sandboxed iframe or data: page can send.
+//  * Writes and the book lookup also need the X-DBRPC header. A web page can't attach a custom
+//    header cross-origin without a preflight, and the preflight is only granted to DuelingBook —
+//    while the userscript's extension relay (GM_xmlhttpRequest) isn't subject to CORS and just sends it.
+//  * Host must be this machine (blocks DNS rebinding).
+const RELAY_HEADER = 'x-dbrpc';
 function corsHeaders(origin) {
-  const h = {
+  if (!origin || !cfg.allowedOrigins.includes(origin)) return { Vary: 'Origin' };
+  return {
+    'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-DBRPC',
     'Access-Control-Max-Age': '86400',
     'Access-Control-Allow-Private-Network': 'true',
     'Vary': 'Origin',
   };
-  if (origin) h['Access-Control-Allow-Origin'] = origin;
-  return h;
 }
-
 function originAllowed(origin) {
-  if (!origin) return true; // curl / local tools: no Origin header
-  // Tampermonkey relays the POST from the extension (GM_xmlhttpRequest), which browsers may label
-  // "null" rather than the page's origin. The listener is bound to 127.0.0.1, so this stays local.
-  if (origin === 'null') return true;
+  if (!origin || origin === 'null') return true; // curl, local tools, the extension relay — gated by the header below
+  if (/^(moz|chrome)-extension:\/\//.test(origin)) return true;
   return cfg.allowedOrigins.includes(origin);
+}
+function hostAllowed(host) {
+  return typeof host === 'string' && new RegExp(`^(127\\.0\\.0\\.1|localhost|\\[::1\\]):${cfg.port}$`).test(host);
 }
 
 function send(res, status, body, extra = {}) {
@@ -152,6 +202,8 @@ function health() {
     state,
     stateAgeSeconds: stateAt ? Math.round((Date.now() - stateAt) / 1000) : null,
     activity: toActivity(state, cfg),
+    rps: { rows: store.rows().length, players: store.players().length },
+    bot: bot ? bot.status() : { status: 'off' },
     pid: process.pid,
   };
 }
@@ -173,12 +225,18 @@ function readBody(req) {
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   const url = new URL(req.url, 'http://localhost');
+  if (!hostAllowed(req.headers.host)) return send(res, 403, { ok: false, error: 'host not allowed' });
   if (!originAllowed(origin)) {
     log(`rejected request from origin ${origin}`);
     return send(res, 403, { ok: false, error: 'origin not allowed' });
   }
   const cors = corsHeaders(origin);
-  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.method === 'OPTIONS') {
+    if (!cors['Access-Control-Allow-Origin']) return send(res, 403, { ok: false, error: 'origin not allowed' });
+    res.writeHead(204, cors); return res.end();
+  }
+  const guarded = req.method === 'POST' || url.pathname === '/rps/player';
+  if (guarded && req.headers[RELAY_HEADER] !== '1') return send(res, 403, { ok: false, error: 'missing X-DBRPC header' }, cors);
 
   try {
     if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, health(), cors);
@@ -204,6 +262,18 @@ const server = http.createServer(async (req, res) => {
       applyState(normalizeState(body), body && body.source ? String(body.source).slice(0, 40) : 'userscript');
       return send(res, 200, { ok: true, discord: discord.status, state }, cors);
     }
+    if (req.method === 'POST' && url.pathname === '/rps') {
+      let body;
+      try { body = JSON.parse(await readBody(req)); } catch { return send(res, 400, { ok: false, error: 'invalid JSON' }, cors); }
+      const r = ingestRps(body);
+      return send(res, r.error ? 400 : 200, Object.assign({ ok: !r.error }, r), cors);
+    }
+    if (req.method === 'GET' && url.pathname === '/rps/player') {
+      const name = store.resolve(url.searchParams.get('name') || '');
+      if (!name) return send(res, 404, { ok: false, error: 'never seen that player' }, cors);
+      const rows = store.rows();
+      return send(res, 200, { ok: true, stats: rps.stats(rows, name), crowd: rps.overall(rows, store.get('me')) }, cors);
+    }
     return send(res, 404, { ok: false, error: 'not found' }, cors);
   } catch (e) {
     return send(res, 500, { ok: false, error: e.message }, cors);
@@ -220,13 +290,15 @@ server.on('error', (e) => {
 
 server.listen(cfg.port, cfg.host, () => {
   log(`duelingbook-rpc listening on http://${cfg.host}:${cfg.port} (pid ${process.pid}, node ${process.version})`);
-  discord.start();
+  if (!process.env.DBRPC_NO_DISCORD) discord.start();
+  if (bot) bot.start();
 });
 
 async function shutdown(signal) {
   log(`${signal} — shutting down`);
   server.close();
-  await discord.stop();
+  store.saveNow();
+  await Promise.all([discord.stop(), bot ? bot.stop() : null]);
   process.exit(0);
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));

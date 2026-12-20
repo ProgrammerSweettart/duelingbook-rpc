@@ -34,11 +34,19 @@ Then open duelingbook.com with **Discord running** (the desktop app — Discord 
 
 To update later, run the same command again. To remove it: `~/.duelingbook-rpc/uninstall.sh`
 
-## Bonus: RPS book
+## RPS bot (Discord)
 
-A separate userscript that remembers every rock-paper-scissors throw you see — duels you play, duels you watch, and **replays you open** — and shows your opponent's history on the RPS screen, with a suggested throw once there's enough data to mean something. Never seen them? It falls back to what everyone you've recorded tends to throw.
+Paste a DuelingBook replay link in your Discord server. The bot replies with an **Open replay** button; open it, and the reply becomes:
 
-**[Install the RPS book](https://raw.githubusercontent.com/ProgrammerSweettart/duelingbook-rpc/main/userscripts/db-rps.user.js)** (Tampermonkey opens it). It doesn't need the background app — it works on its own. To build up history on someone fast, open their replays: each one adds every RPS round in it.
+> **Alpha** vs **Beta** · Goat Format
+> 1st throw — Alpha: **Rock** · Beta: **Rock** (tie)
+> 2nd throw — Alpha: **Paper** · Beta: **Scissors** (Beta wins)
+
+Every round is kept, so **`/rps user name:Beta`** shows anyone's history: their Rock/Paper/Scissors split, what they open with, whether they repeat after a tie, and a suggested throw once there's enough data to mean something. Duels you play or watch are counted automatically too.
+
+Why the button: every replay needs a Cloudflare check that only a real browser passes, so the bot can't open replays on its own. Your browser opens it and hands the rounds over.
+
+**Turn it on (once):** `~/.duelingbook-rpc/setup-bot.sh` walks you through getting a bot token from Discord and adding the bot to your server.
 
 ## What it doesn't share
 

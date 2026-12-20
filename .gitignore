@@ -1,4 +1,6 @@
-node_modules/
-captures/*.json
 .DS_Store
 assets/
+captures/*.json
+data/
+node_modules/
+secrets.json
