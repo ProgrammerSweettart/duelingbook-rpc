@@ -10,7 +10,8 @@
     "install-agent": "./install.sh",
     "uninstall-agent": "./uninstall.sh",
     "logs": "tail -n 50 -f ~/Library/Logs/duelingbook-rpc.log",
-    "status": "curl -s http://127.0.0.1:41337/"
+    "status": "curl -s http://127.0.0.1:41337/",
+    "decklist": "node scripts/decklist.js"
   },
   "keywords": [],
   "author": "",

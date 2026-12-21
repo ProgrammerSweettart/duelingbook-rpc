@@ -45,11 +45,13 @@ function loadUserscript(reveal, { pathname = '/' } = {}) {
     navigator: { sendBeacon: (url, body) => { win.__beacons.push(JSON.parse(body)); } },
     localStorage: storage, sessionStorage: storage,
     // what the service would receive, split by endpoint
-    __presencePosts: [], __rpsPosts: [], __beacons: [], __pagehide: [], __headers: [],
+    __presencePosts: [], __rpsPosts: [], __replayPosts: [], __beacons: [], __pagehide: [], __headers: [], master: 2,
     fetch: async (url, opts) => {
       win.__headers.push(opts.headers || {});
       const body = JSON.parse(opts.body);
-      if (/\/rps$/.test(url)) win.__rpsPosts.push(body); else { win.__lastPost = body; win.__presencePosts.push(body); }
+      if (/\/rps$/.test(url)) win.__rpsPosts.push(body);
+      else if (/\/replay$/.test(url)) win.__replayPosts.push(body);
+      else { win.__lastPost = body; win.__presencePosts.push(body); }
       return { ok: true };
     },
     XMLHttpRequest: FakeXHR,
@@ -222,6 +224,11 @@ test('replay tab: hands the RPS rounds to the service, and never touches your Di
   await drain();
   assert.equal(win.__rpsPosts.length, 1);
   assert.ok(win.__headers.every((h) => h['X-DBRPC'] === '1'), 'every post carries the relay header');
+  // the whole replay is kept too, with whether the viewer offered Show Both
+  assert.equal(win.__replayPosts.length, 1);
+  assert.equal(win.__replayPosts[0].master, 2);
+  assert.match(win.__replayPosts[0].url, /\/replay$/);
+  assert.equal(win.__replayPosts[0].data.plays.length, 3, 'as received: every play, not just RPS');
   const sent = win.__rpsPosts[0];
   assert.equal(sent.kind, 'replay');
   assert.deepEqual(sent.data.player1, { username: 'Alpha' }, 'only the name leaves the page, not rating or picture');

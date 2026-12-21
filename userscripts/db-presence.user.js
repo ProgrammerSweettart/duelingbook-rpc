@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DuelingBook → Discord Rich Presence
 // @namespace    duelingbook-rpc
-// @version      1.0.1
+// @version      1.0.2
 // @description  Sends deck-editor / duel / watching / browsing / AFK state to the local duelingbook-rpc service, which mirrors it to Discord.
 // @author       duelingbook-rpc
 // @match        https://www.duelingbook.com/*
@@ -48,7 +48,7 @@ function pageMain() {
   'use strict';
   if (window.__dbrpc) return;
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const BASE = 'http://127.0.0.1:41337';
   const ENDPOINT = BASE + '/presence';
   const ON_REPLAY_PAGE = /^\/replay/.test(location.pathname); // replay tabs forward RPS only, never presence
@@ -268,6 +268,10 @@ function pageMain() {
               const name = (p) => (p && typeof p.username === 'string' ? { username: p.username } : undefined);
               queueRps({ kind: 'replay', data: { id: data.id, format: data.format, player1: name(data.player1), player2: name(data.player2), plays: data.plays.filter((x) => x && x.play === 'RPS') } });
               flushRps();
+              // the whole replay, as DuelingBook sent it, for decklists (the service decides what was visible)
+              replayQueue.push(JSON.stringify({ url: location.href, master: Number(g('master')), data }));
+              if (replayQueue.length > 5) replayQueue.splice(replayFlushing ? 1 : 0, 1);
+              flushReplays();
             } catch { /* never break the replay viewer */ }
           });
         }
@@ -446,6 +450,19 @@ function pageMain() {
 
   // ---- RPS rounds → the local service, which keeps the book and feeds the Discord bot.
   // Queued so nothing is lost while the service restarts; flushed every tick.
+  const replayQueue = [];
+  let replayFlushing = false;
+  async function flushReplays() {
+    if (replayFlushing || !replayQueue.length) return;
+    replayFlushing = true;
+    while (replayQueue.length) {
+      const item = replayQueue[0];
+      try { await send(item, '/replay'); replayQueue.shift(); }
+      catch (e) { if (/HTTP 4\d\d/.test(String(e && e.message))) { replayQueue.shift(); continue; } break; }
+    }
+    replayFlushing = false;
+  }
+
   const rpsQueue = [];
   let rpsFlushing = false;
   function queueRps(item) { rpsQueue.push(item); if (rpsQueue.length > 300) rpsQueue.splice(rpsFlushing ? 1 : 0, 1); }
@@ -531,6 +548,7 @@ function pageMain() {
   let wasClient = false;
   function tick() {
     flushRps();
+    flushReplays();
     const s = settle(computeState());
     if (ON_REPLAY_PAGE) return s; // the replay viewer's globals mimic a live duel; never report from it
     if (s.kind !== 'none') wasClient = true;
@@ -561,7 +579,7 @@ function pageMain() {
 (() => {
   'use strict';
   const BASE = 'http://127.0.0.1:41337';
-  const PATHS = new Set(['/presence', '/rps']); // the page half can only reach these two
+  const PATHS = new Set(['/presence', '/rps', '/replay']); // the only paths the page half can reach
   const EV_SEND = '__dbrpc_send';
   const EV_RESULT = '__dbrpc_result';
   const gmx = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest

@@ -10,6 +10,8 @@
 //   GET  /userscripts/<name>.user.js   serves the userscripts so Tampermonkey can install/update from a URL
 //   POST /rps        RPS rounds from the browser: {kind:'live', duelId, round, msg, me} | {kind:'replay', data}
 //   GET  /rps/player?name=X   that player's RPS stats (JSON)
+//   POST /replay     a replay you opened, as your browser received it → data/replays/<duelId>.json
+//                    (decklists: node scripts/decklist.js <username>)
 //
 // Runs under launchd (see install.sh); logs go to stdout → ~/Library/Logs/duelingbook-rpc.log
 
@@ -77,6 +79,28 @@ if (!process.env.DBRPC_NO_BOT) {
     catch (e) { log(`Discord bot off: couldn't load it (${e.message}). Re-run the installer to fetch discord.js.`); }
   }
   else log('Discord bot off — run setup-bot.sh to turn on the RPS bot');
+}
+
+// Replays you open are kept exactly as your browser received them, so decklists can be rebuilt any
+// time (scripts/decklist.js decides what was visible; nothing here filters or interprets them).
+function saveReplay(body) {
+  const d = body && body.data;
+  if (!d || typeof d !== 'object' || !Array.isArray(d.plays)) return { error: 'not a replay' };
+  const duelId = Number(d.id);
+  if (!Number.isSafeInteger(duelId) || duelId <= 0) return { error: 'no duel id' };
+  const m = typeof body.url === 'string' ? /[?&]id=(?:(\d+)-)?(\d+)/.exec(body.url) : null;
+  const archive = { savedAt: new Date().toISOString(), url: typeof body.url === 'string' ? body.url.slice(0, 300) : undefined,
+    userId: m && m[1] ? Number(m[1]) : null, master: Number.isFinite(Number(body.master)) ? Number(body.master) : null, data: d };
+  try {
+    const dir = path.join(DATA_DIR, 'replays');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${duelId}.json`), tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(archive));
+    fs.renameSync(tmp, file);
+  } catch (e) { return { error: `could not save: ${e.message}` }; }
+  const who = [d.player1, d.player2].map((p) => (p && p.username) || '?').join(' vs ');
+  log(`replay ← ${duelId}: ${who} · ${d.plays.length} plays saved`);
+  return { duelId, plays: d.plays.length };
 }
 
 function ingestRps(body) {
@@ -208,13 +232,15 @@ function health() {
   };
 }
 
-function readBody(req) {
+const MAX_REPLAY_BODY = 32 * 1024 * 1024; // a long best-of-3 with full card text runs to megabytes
+
+function readBody(req, max = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (c) => {
       size += c.length;
-      if (size > MAX_BODY) { reject(new Error('body too large')); req.destroy(); return; }
+      if (size > max) { reject(new Error('body too large')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -266,6 +292,12 @@ const server = http.createServer(async (req, res) => {
       let body;
       try { body = JSON.parse(await readBody(req)); } catch { return send(res, 400, { ok: false, error: 'invalid JSON' }, cors); }
       const r = ingestRps(body);
+      return send(res, r.error ? 400 : 200, Object.assign({ ok: !r.error }, r), cors);
+    }
+    if (req.method === 'POST' && url.pathname === '/replay') {
+      let body;
+      try { body = JSON.parse(await readBody(req, MAX_REPLAY_BODY)); } catch (e) { return send(res, e.message === 'body too large' ? 413 : 400, { ok: false, error: e.message === 'body too large' ? 'too large' : 'invalid JSON' }, cors); }
+      const r = saveReplay(body);
       return send(res, r.error ? 400 : 200, Object.assign({ ok: !r.error }, r), cors);
     }
     if (req.method === 'GET' && url.pathname === '/rps/player') {

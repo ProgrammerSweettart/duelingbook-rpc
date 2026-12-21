@@ -98,3 +98,19 @@ test('POST /rps refuses junk and foreign pages; the book survives a restart', as
   const file = path.join(s.dir, 'data', 'rps.json');
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).rows.length, 2);
 });
+
+test('POST /replay keeps the replay as received, with who shared it and whether Show Both was offered', async () => {
+  const s = await boot();
+  try {
+    const big = Array.from({ length: 900 }, (_, k) => ({ play: 'To GY', username: 'A', id: k, card: { name: `Card ${k}`, effect: 'x'.repeat(200) } }));
+    const r = await s.post('/replay', { url: 'https://www.duelingbook.com/replay?id=998566-88171257', master: 2, data: { id: 88171257, player1: { username: 'scrub4life' }, player2: { username: 'Mp' }, plays: big } });
+    assert.equal(r.status, 200, 'a replay far bigger than 64 KB is accepted');
+    const saved = JSON.parse(fs.readFileSync(path.join(s.dir, 'data', 'replays', '88171257.json'), 'utf8'));
+    assert.equal(saved.userId, 998566); assert.equal(saved.master, 2);
+    assert.equal(saved.data.plays.length, 900);
+    assert.match(s.log(), /replay ← 88171257: scrub4life vs Mp · 900 plays saved/);
+    assert.equal((await s.post('/replay', { data: { id: 5 } })).status, 400, 'no plays');
+    assert.equal((await s.post('/replay', { data: { plays: [] } })).status, 400, 'no duel id');
+    assert.equal((await s.post('/replay', { data: { id: 6, plays: [] } }, { 'X-DBRPC': '' })).status, 403, 'header still required');
+  } finally { await s.stop(); }
+});
